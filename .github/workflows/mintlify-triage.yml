@@ -1,0 +1,65 @@
+name: Mintlify PR Triage
+
+# Auto-triages documentation PRs opened by the Mintlify bot. A Claude classifier
+# verifies each PR against the actual code and then takes exactly one action:
+#   - MERGE  (enable auto-merge; it lands only after CI passes)
+#   - CLOSE  (stale / backend-internal / inaccurate / duplicate)
+#   - REVIEW (label needs-human-review when it can't safely decide)
+# Replaces the previous naive "auto-merge every bot PR" workflow.
+
+on:
+  pull_request:
+    types: [opened, reopened]
+
+concurrency:
+  group: mintlify-triage-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  triage:
+    if: github.actor == 'mintlify[bot]'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # enable auto-merge
+      pull-requests: write # close / label / comment
+      id-token: write # claude-code-action auth
+      actions: read # read CI status
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1 # full file tree (code + docs) so feature greps work
+
+      - name: Ensure review label exists
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh label create needs-human-review --color FBCA04 --description "Mintlify PR the auto-triage could not safely decide" --force
+
+      - name: Classify and act
+        uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          additional_permissions: |
+            actions: read
+          claude_args: >-
+            --allowed-tools "Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr merge:*),Bash(gh pr close:*),Bash(gh pr edit:*),Bash(gh pr comment:*),Bash(gh api:*),Bash(git grep:*),Bash(git log:*),Bash(git show:*),Bash(git ls-files:*),Grep,Glob,Read"
+          prompt: |
+            You are the documentation-PR triager for ${{ github.repository }}. PR #${{ github.event.pull_request.number }} was opened by the Mintlify docs bot. Decide and execute EXACTLY ONE outcome: MERGE, CLOSE, or REVIEW. Be conservative — when in doubt, choose REVIEW. Everything published must be user-facing, accurate, and free of backend/internal detail. Do not ask questions; take the action yourself with the gh CLI.
+
+            Investigate first (read-only):
+            - Diff + metadata: `gh pr diff ${{ github.event.pull_request.number }}` and `gh pr view ${{ github.event.pull_request.number }} --json files,mergeable,mergeStateStatus,title,body`. A non-mergeable / conflicting PR usually means it targets a page that was renamed or deleted (stale).
+            - Confirm any feature the PR documents actually exists in the code: `git grep -i "<symbol or exact UI string>" -- mcpjam-inspector/ sdk/`. If you cannot find it, treat the feature as non-existent.
+            - Check whether the content is already documented: `git grep -i "<phrase>" -- docs/`.
+
+            Decision rules:
+            - CLOSE if ANY: the PR adds/edits anything under `docs/contributing/**`; it documents backend or internal mechanics (Convex, internal HTTP endpoints/routes, environment variables, secrets/keys, server-side persistence or runtime, internal source-file paths); the documented feature does not exist in the code; it targets a deleted/renamed page and cannot apply cleanly; it duplicates content already in `docs/`; or it has a clear factual error versus the code (wrong number, label, or behavior).
+            - MERGE only if ALL: it is mergeable, every target page still exists, the feature is confirmed present in the code, the content is user-facing and accurate, and it is not a duplicate.
+            - REVIEW otherwise.
+
+            Execute exactly one, then stop:
+            - MERGE  → `gh pr merge ${{ github.event.pull_request.number }} --auto --squash`
+            - CLOSE  → `gh pr close ${{ github.event.pull_request.number }} --comment "<one concise sentence>"`
+            - REVIEW → `gh pr edit ${{ github.event.pull_request.number }} --add-label needs-human-review` then `gh pr comment ${{ github.event.pull_request.number }} --body "Auto-triage couldn't safely decide: <one concise reason>."`
+
+            Never MERGE if you could not verify the feature exists in the code, or if anything looks backend/internal — CLOSE or REVIEW instead. Keep any comment to a single sentence.
